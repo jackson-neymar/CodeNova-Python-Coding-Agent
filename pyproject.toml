@@ -1,7 +1,7 @@
 [project]
 name = "codenova"
 version = "0.2.0"
-description = "A Coding Agent for safe, verifiable Python dependency upgrades"
+description = "A repository-aware Coding Agent for understanding, fixing, and verifying real codebases"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

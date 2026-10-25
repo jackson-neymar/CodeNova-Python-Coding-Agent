@@ -30,21 +30,9 @@ def main() -> None:
         filemode="w",
     )
 
-    # Dependency migration is an offline-capable workflow and must not require
-    # the chat provider configuration to exist.  Dispatch it before loading the
-    # regular interactive-agent configuration.
-    if len(sys.argv) > 1 and sys.argv[1] == "migrate":
-        from codenova.migration.cli import main as migration_main
-
-        raise SystemExit(migration_main(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] == "benchmark":
-        from codenova.migration.benchmark import main as benchmark_main
-
-        raise SystemExit(benchmark_main(sys.argv[2:]))
-
     parser = argparse.ArgumentParser(
         prog="codenova",
-        description="CodeNova — a Coding Agent for Python dependency upgrades (use `codenova migrate --help`)",
+        description="CodeNova — a repository-aware Coding Agent",
     )
     parser.add_argument(
         "--mode",

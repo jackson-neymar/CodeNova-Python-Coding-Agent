@@ -142,12 +142,20 @@ class ToolRegistry:
 
 
 def create_default_registry(file_cache: FileCache | None = None, file_history: Any = None) -> ToolRegistry:
+    from codenova.repository import RepositoryIntelligence
     from codenova.tools.bash import Bash
     from codenova.tools.edit_file import EditFile
     from codenova.tools.file_state_cache import FileStateCache
     from codenova.tools.glob import Glob
     from codenova.tools.grep import Grep
     from codenova.tools.read_file import ReadFile
+    from codenova.tools.repository import (
+        FindReferences,
+        FindSymbol,
+        GetDependencies,
+        GetRepoMap,
+        RepoSearch,
+    )
     from codenova.tools.write_file import WriteFile
 
     file_state_cache = FileStateCache()
@@ -159,4 +167,10 @@ def create_default_registry(file_cache: FileCache | None = None, file_history: A
     registry.register(Bash())
     registry.register(Glob())
     registry.register(Grep())
+    repository = RepositoryIntelligence()
+    registry.register(RepoSearch(repository))
+    registry.register(FindSymbol(repository))
+    registry.register(FindReferences(repository))
+    registry.register(GetDependencies(repository))
+    registry.register(GetRepoMap(repository))
     return registry
