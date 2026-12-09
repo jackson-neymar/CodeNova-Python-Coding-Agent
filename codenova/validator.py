@@ -240,6 +240,16 @@ def validate_sandbox(raw_sb: dict | None) -> dict:
     return result
 
 
+def validate_harness(raw: object) -> dict:
+    from pydantic import ValidationError
+    from .harness.models import HarnessConfig
+
+    try:
+        return HarnessConfig.model_validate({} if raw is None else raw).model_dump()
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid harness configuration: {exc}") from exc
+
+
 def validate_config_structure(raw: object) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
@@ -253,6 +263,7 @@ def validate_config_structure(raw: object) -> dict:
 
     return {
         "providers": validate_providers(raw["providers"]),
+        "harness": validate_harness(raw.get("harness")),
         "permission_mode": validate_permission_mode(raw.get("permission_mode", "default")),
         "mcp_servers": validate_mcp_servers(raw.get("mcp_servers")),
         "hooks": validate_hooks(raw.get("hooks")),

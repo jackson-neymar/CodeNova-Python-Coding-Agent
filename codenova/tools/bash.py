@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
+import os
+import time
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -110,7 +112,7 @@ def _exit_code_hint(command: str, exit_code: int) -> str:
 
 class Params(BaseModel):
     command: str = Field(description="Shell command to execute")
-    timeout: int = Field(default=120, description="Timeout in seconds (max 600)")
+    timeout: int = Field(default=120, ge=1, description="Timeout in seconds (max 600)")
 
 
 class Bash(Tool):
@@ -121,6 +123,7 @@ class Bash(Tool):
 
     # 工作目录，为 None 时使用当前进程的工作目录
     work_dir: str | None = None
+    environment: dict[str, str] | None = None
 
     # OS 级沙箱实例和配置（由外部注入，为 None 时不启用沙箱）
     sandbox: Sandbox | None = None
@@ -128,6 +131,11 @@ class Bash(Tool):
 
     async def execute(self, params: Params) -> ToolResult:
         timeout = min(params.timeout, MAX_TIMEOUT)
+        started = time.monotonic()
+        metadata = {"kind": "command", "command": params.command,
+                    "cwd": os.path.abspath(self.work_dir or os.getcwd()),
+                    "timeout_seconds": timeout, "exit_code": None,
+                    "status": "running", "streams": "merged"}
 
         # 如果启用了 OS 沙箱，将命令包装为沙箱内执行
         actual_command = params.command
@@ -140,14 +148,22 @@ class Bash(Tool):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,  # 合并 stderr 到 stdout
                 cwd=self.work_dir,
+                env={**os.environ, **self.environment} if self.environment is not None else None,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            return ToolResult(output=f"Error: command timed out after {timeout}s", is_error=True)
+            metadata.update(status="timeout", elapsed_seconds=time.monotonic() - started)
+            return ToolResult(output=f"Error: command timed out after {timeout}s", is_error=True, metadata=metadata)
+        except asyncio.CancelledError:
+            if 'proc' in locals() and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
         except Exception as e:
-            return ToolResult(output=f"Error executing command: {e}", is_error=True)
+            metadata.update(status="infrastructure_error", elapsed_seconds=time.monotonic() - started)
+            return ToolResult(output=f"Error executing command: {e}", is_error=True, metadata=metadata)
 
         # 合并流输出，不再区分 stdout/stderr
         output = stdout.decode(errors="replace") if stdout else ""
@@ -165,4 +181,5 @@ class Bash(Tool):
         if not output:
             output = "(no output)"
 
-        return ToolResult(output=output, is_error=False)
+        metadata.update(exit_code=exit_code, status="completed", elapsed_seconds=time.monotonic() - started)
+        return ToolResult(output=output, is_error=False, metadata=metadata)

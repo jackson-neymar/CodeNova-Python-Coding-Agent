@@ -316,6 +316,9 @@ class StreamingExecutor:
                 out.append(result)
         return out
 
+    async def cancel(self) -> None:
+        await self._scheduler.cancel()
+
 
 # ---------------------------------------------------------------------------
 # Agent 主循环
@@ -335,6 +338,8 @@ class Agent:
         memory_manager: MemoryManager | None = None,
         hook_engine: HookEngine | None = None,
         runtime_journal: ExecutionJournal | None = None,
+        harness_runtime: Any = None,
+        read_only_memory_content: str = "",
     ) -> None:
         self.client = client
         self.registry = registry
@@ -357,10 +362,14 @@ class Agent:
         self.total_output_tokens = 0
         self.instructions_content = instructions_content
         self.memory_manager = memory_manager
+        self.read_only_memory_content = read_only_memory_content
         self.hook_engine = hook_engine
         self.runtime_journal = runtime_journal
+        self.harness_runtime = harness_runtime
+        self.harness_context: dict[str, str] = {}
         self.last_scheduler_stats = SchedulerStats()
         self._loop_count = 0
+        self._active_executor: StreamingExecutor | None = None
         # 记忆提取合并策略（对齐 Go 版 inProgress + pendingContext）：
         # _extracting: 标记是否有提取正在进行
         # _pending_extraction: 提取期间又触发了新请求，标记需要尾随提取
@@ -410,7 +419,7 @@ class Agent:
                 trace_id=self._runtime_trace_id(),
                 tool_call_id=tool_call_id,
                 idempotency_key=tool_call_id,
-                payload=payload,
+                payload={**(payload or {}), **self.harness_context},
             )
         except Exception as exc:
             # Observability must never take down an active coding session.
@@ -572,7 +581,7 @@ class Agent:
         )
         conversation.inject_environment(env_context)
 
-        memory_content = self.memory_manager.load() if self.memory_manager else ""
+        memory_content = self.memory_manager.load() if self.memory_manager else self.read_only_memory_content
         conversation.inject_long_term_memory(self.instructions_content, memory_content)
         self._record_runtime_event(
             RuntimeEventType.RUN_STARTED,
@@ -627,6 +636,7 @@ class Agent:
                 hook_prompts=hook_prompts,
                 coordinator_mode=self.coordinator_mode,
                 agent_catalog=self._agent_catalog_list or None,
+                harness_policy=self.harness_runtime.prompt_policy if self.harness_runtime else "",
             )
 
             if self.plan_mode:
@@ -687,7 +697,7 @@ class Agent:
                     boundary=compact_result.boundary,
                 )
                 conversation.inject_environment(env_context)
-                mem = self.memory_manager.load() if self.memory_manager else ""
+                mem = self.memory_manager.load() if self.memory_manager else self.read_only_memory_content
                 conversation.inject_long_term_memory(
                     self.instructions_content, mem
                 )
@@ -700,6 +710,7 @@ class Agent:
 
             collector = StreamCollector()
             executor = StreamingExecutor(self.registry, self.work_dir)
+            self._active_executor = executor
             deferred_tool_calls: list[ToolCallComplete] = []
             llm_stream = self.client.stream(conversation, system=system, tools=tools)
             async for event in collector.consume(llm_stream):
@@ -744,6 +755,7 @@ class Agent:
 
             self.total_input_tokens += response.input_tokens
             self.total_output_tokens += response.output_tokens
+            self._record_harness_usage(response, system)
             yield UsageEvent(
                 input_tokens=self.total_input_tokens,
                 output_tokens=self.total_output_tokens,
@@ -1002,6 +1014,7 @@ class Agent:
                     result=ToolResult(
                         output=str(cached.get("output", "")),
                         is_error=bool(cached.get("is_error", False)),
+                        metadata=dict(cached.get("metadata") or {}),
                     ),
                     elapsed=0.0,
                     is_unknown=bool(cached.get("is_unknown", False)),
@@ -1023,6 +1036,7 @@ class Agent:
                 "output": executed.result.output,
                 "is_error": executed.result.is_error,
                 "is_unknown": executed.is_unknown,
+                "metadata": executed.result.metadata,
                 "elapsed_ms": round(executed.elapsed * 1000, 3),
             },
         )
@@ -1085,7 +1099,8 @@ class Agent:
                 )
 
         try:
-            params = tool.params_model.model_validate(tc.arguments)
+            arguments = self.harness_runtime.tool_arguments(tc.tool_name, tc.arguments) if self.harness_runtime else tc.arguments
+            params = tool.params_model.model_validate(arguments)
             result = await tool.execute(params)
         except ValidationError as e:
             result = ToolResult(output=f"Parameter validation error: {e}", is_error=True)
@@ -1112,6 +1127,17 @@ class Agent:
             is_unknown=False,
         )
 
+
+    def _record_harness_usage(self, response, system: str) -> None:
+        if not self.harness_context:
+            return
+        from codenova.harness.models import content_hash
+        self._record_runtime_event("harness_model_usage", payload={
+            "input_tokens": response.input_tokens, "output_tokens": response.output_tokens,
+            "cache_read": response.cache_read, "cache_creation": response.cache_creation,
+            "system_prompt_hash": content_hash(system),
+            "tool_schemas_hash": content_hash(self.registry.get_all_schemas(self.protocol)),
+        })
 
     async def _execute_batch_parallel(
         self, calls: list[ToolCallComplete]
@@ -1268,7 +1294,7 @@ class Agent:
             self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
         )
             conversation.inject_environment(env_context)
-            memory_content = self.memory_manager.load() if self.memory_manager else ""
+            memory_content = self.memory_manager.load() if self.memory_manager else self.read_only_memory_content
             conversation.inject_long_term_memory(
                 self.instructions_content, memory_content
             )
@@ -1295,7 +1321,7 @@ class Agent:
             conversation.inject_environment(env_context)
 
             if self.instructions_content:
-                memory_content = self.memory_manager.load() if self.memory_manager else ""
+                memory_content = self.memory_manager.load() if self.memory_manager else self.read_only_memory_content
                 conversation.inject_long_term_memory(
                     self.instructions_content, memory_content
                 )
@@ -1317,6 +1343,7 @@ class Agent:
         system = build_system_prompt(
             hook_prompts=hook_prompts,
             coordinator_mode=self.coordinator_mode,
+            harness_policy=self.harness_runtime.prompt_policy if self.harness_runtime else "",
         )
 
         tools = self.registry.get_all_schemas(self.protocol)
@@ -1405,6 +1432,7 @@ class Agent:
             response = collector.response
             self.total_input_tokens += response.input_tokens
             self.total_output_tokens += response.output_tokens
+            self._record_harness_usage(response, system)
 
             if event_callback:
                 event_callback({
@@ -1464,6 +1492,7 @@ class Agent:
             )
 
             executor = StreamingExecutor(self.registry, self.work_dir)
+            self._active_executor = executor
             for tc in response.tool_calls:
                 if event_callback:
                     event_callback({

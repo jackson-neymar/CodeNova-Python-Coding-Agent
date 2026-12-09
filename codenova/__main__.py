@@ -53,6 +53,14 @@ def main() -> None:
         help="Output format for -p mode: 'text' (default) prints final text, 'stream-json' emits NDJSON events",
     )
     parser.add_argument(
+        "--harness", choices=["off", "observe", "explicit"], default=None,
+        help="Run harness observation or one isolated improvement round (default: config)",
+    )
+    parser.add_argument("--harness-check", action="append", default=[],
+                        help="Fixed local acceptance command for explicit mode; repeat for multiple checks")
+    parser.add_argument("--harness-protect", action="append", default=[],
+                        help="Snapshot-relative custom acceptance script to preserve during verification; repeatable")
+    parser.add_argument(
         "--remote",
         action="store_true",
         default=False,
@@ -68,6 +76,19 @@ def main() -> None:
 
     mode_str = args.mode if args.mode else config.permission_mode
     permission_mode = PermissionMode(mode_str)
+    if args.harness is not None:
+        from codenova.harness.models import HarnessConfig
+        config.harness = HarnessConfig.model_validate({**config.harness.model_dump(),
+                                                      "enabled": args.harness != "off", "trigger": args.harness})
+    if config.harness.enabled and config.harness.trigger != "off":
+        if args.p is None:
+            parser.error("Harness P0 currently supports only non-interactive -p mode")
+        if config.harness.trigger not in {"observe", "explicit"}:
+            parser.error("Harness supports off/observe/explicit; on_failure is planned for P4")
+        if config.harness.trigger == "explicit" and not args.harness_check:
+            parser.error("Explicit harness requires --harness-check with a fixed local acceptance command")
+        if config.enable_coordinator_mode:
+            parser.error("Harness observation is not supported in coordinator mode yet")
 
     try:
         hooks = load_hooks(config.raw_hooks)
@@ -79,7 +100,8 @@ def main() -> None:
 
     if args.p is not None:
         output_format = getattr(args, "output_format", "text")
-        asyncio.run(_run_prompt(config, permission_mode, hook_engine, args.p, output_format))
+        asyncio.run(_run_prompt(config, permission_mode, hook_engine, args.p, output_format,
+                                harness_checks=tuple(args.harness_check), harness_protected_paths=tuple(args.harness_protect)))
         return
 
     # Remote 模式：启动 WebSocket 服务器，浏览器访问 http://localhost:18888
@@ -115,6 +137,41 @@ def main() -> None:
 
 async def _run_prompt(
     config, permission_mode, hook_engine, prompt: str, output_format: str = "text",
+    *, harness_checks: tuple[str, ...] = (),
+    harness_protected_paths: tuple[str, ...] = (),
+) -> dict[str, int | float]:
+    from codenova.harness.evidence import HarnessObservation
+    from codenova.harness.models import HarnessConfig
+
+    harness = getattr(config, "harness", HarnessConfig())
+    observation = None
+    if harness.enabled and harness.trigger != "off":
+        if harness.trigger == "explicit" and not config.enable_coordinator_mode:
+            from codenova.harness.cli import run_explicit
+            return await run_explicit(config, permission_mode, prompt, output_format, harness_checks, harness_protected_paths)
+        if harness.trigger != "observe" or config.enable_coordinator_mode:
+            raise ConfigError("Harness P0 supports observe mode for the ordinary main Agent only")
+        observation = HarnessObservation()
+    status = "interrupted"
+    try:
+        result = await _run_prompt_impl(config, permission_mode, hook_engine, prompt, output_format, observation)
+        status = "error" if observation is not None and observation.had_error else "completed"
+        return result
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        if observation is not None:
+            try:
+                observation.finish(status)
+                if observation.task is not None:
+                    print(f"Harness evidence: {observation.directory / 'evidence.json'}", file=sys.stderr)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to persist harness observation")
+
+
+async def _run_prompt_impl(
+    config, permission_mode, hook_engine, prompt: str, output_format: str = "text", observation=None,
 ) -> dict[str, int | float]:
     from codenova.agent import (
         Agent,
@@ -246,6 +303,8 @@ async def _run_prompt(
     # 使用事件驱动的 agent.run()，支持 text 和 stream-json 两种输出格式
     conv = ConversationManager()
     conv.add_user_message(prompt)
+    if observation is not None:
+        observation.start(agent, config, provider, prompt, instructions)
 
     start = time.monotonic()
     text_buf = ""
@@ -339,6 +398,8 @@ async def _run_prompt(
             break
 
         elif isinstance(event, ErrorEvent):
+            if observation is not None:
+                observation.had_error = True
             if is_json:
                 emit_json({"type": "error", "message": event.message})
             else:

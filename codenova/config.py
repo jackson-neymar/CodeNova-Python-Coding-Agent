@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+from .harness.models import HarnessConfig
 
 from .validator import (
     ConfigError,
@@ -148,6 +149,9 @@ class AppConfig:
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
     sandbox: SandboxAppConfig = field(default_factory=SandboxAppConfig)
+    harness: HarnessConfig = field(default_factory=HarnessConfig)
+    # Preserve field presence so a later layer can explicitly disable observation.
+    _harness_overrides: dict = field(default_factory=dict, repr=False)
 
 
 def _load_single_file(path: Path) -> AppConfig:
@@ -209,10 +213,17 @@ def _load_single_file(path: Path) -> AppConfig:
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
         sandbox=sandbox_cfg,
+        harness=HarnessConfig.model_validate(validated["harness"]),
+        _harness_overrides=dict(raw.get("harness") or {}),
     )
 
 
 def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
+    if override._harness_overrides:
+        base.harness = HarnessConfig.model_validate({
+            **base.harness.model_dump(), **override._harness_overrides,
+        })
+        base._harness_overrides.update(override._harness_overrides)
     if override.providers:
         base.providers = override.providers
     if override.permission_mode != "default":

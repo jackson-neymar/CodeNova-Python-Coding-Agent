@@ -187,3 +187,12 @@ class ResourceAwareScheduler(Generic[T]):
         if not tasks:
             return []
         return list(await asyncio.gather(*tasks, return_exceptions=return_exceptions))
+
+    async def cancel(self) -> None:
+        """Drain cancelled workers so an abandoned run cannot keep writing files."""
+        tasks = [item.task for item in self._scheduled]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

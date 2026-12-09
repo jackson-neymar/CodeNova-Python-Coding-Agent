@@ -328,10 +328,14 @@ def build_system_prompt(
     skill_section: str = "",
     memory_section: str = "",
     work_dir: str = ".",
+    harness_policy: str = "",
 ) -> str:
     if coordinator_mode:
         from codenova.teams.coordinator import get_coordinator_system_prompt
-        return get_coordinator_system_prompt(agent_catalog=agent_catalog)
+        result = get_coordinator_system_prompt(agent_catalog=agent_catalog)
+        if harness_policy:
+            result += "\n\n# Execution Policy\n" + harness_policy
+        return result
 
     b = PromptBuilder()
     b.add(IDENTITY_SECTION)
@@ -357,6 +361,8 @@ def build_system_prompt(
         b.add(PromptSection(name="Memory", priority=95, content=memory_section))
 
     result = b.build()
+    if harness_policy:
+        result += "\n\n# Execution Policy\n" + harness_policy
 
     if hook_prompts:
         result += "\n\n# Hook Injected Context\n" + "\n".join(hook_prompts)

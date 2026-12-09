@@ -249,13 +249,18 @@ async def test_stop_cancel():
 
     events: list = []
     cancelled = False
+    first_turn = asyncio.Event()
 
     async def run_agent():
         async for e in agent.run(conv):
             events.append(e)
+            if isinstance(e, TurnComplete):
+                first_turn.set()
 
     task = asyncio.create_task(run_agent())
-    await asyncio.sleep(0.15)
+    # Environment collection can take longer than 150 ms on Windows. Synchronize
+    # on actual progress so cancellation tests execution rather than startup speed.
+    await asyncio.wait_for(first_turn.wait(), timeout=10)
     task.cancel()
     try:
         await task
